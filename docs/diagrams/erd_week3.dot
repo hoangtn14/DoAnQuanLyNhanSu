@@ -1,0 +1,18 @@
+digraph HRFlowERD {
+  graph [rankdir=LR, bgcolor="white", pad="0.25", nodesep="0.45", ranksep="0.7", fontname="DejaVu Sans", label="Lược đồ quan hệ phục vụ tính công theo ca", labelloc=t, fontsize=18];
+  node [shape=record, style="filled", fillcolor="#F8FAFC", color="#64748B", fontname="DejaVu Sans", fontsize=10];
+  edge [color="#475569", penwidth=1.2, arrowsize=0.8, fontname="DejaVu Sans", fontsize=9];
+  departments [label="{departments|PK id\lcode\lname\l}", fillcolor="#E0F2FE"];
+  employees [label="{employees|PK id\lFK department_id\lcode\lfull_name\lbase_salary\l}", fillcolor="#DBEAFE"];
+  shifts [label="{work_shifts|PK id\lcode\lname\lstart_time / end_time\lbreak_start / break_end\lbreak_minutes\l}", fillcolor="#FEF3C7"];
+  schedule [label="{work_schedule|PK id\lFK employee_id\lFK shift_id\lwork_date\lUNIQUE employee_id + work_date\l}", fillcolor="#DCFCE7"];
+  attendance [label="{attendance|PK id\lFK employee_id\lwork_date\lcheck_in / check_out\lstatus\l}", fillcolor="#FCE7F3"];
+  payroll [label="{payroll|PK id\lFK employee_id\lpay_month\nnet_salary\nstatus / locked_at\l}", fillcolor="#F3E8FF"];
+  audit [label="{attendance_audit|PK id\lFK attendance_id\lold_data / new_data\lchanged_by / reason\l}", fillcolor="#E2E8F0"];
+  departments -> employees [label="1 - n"];
+  employees -> schedule [label="1 - n"];
+  shifts -> schedule [label="1 - n"];
+  employees -> attendance [label="1 - n"];
+  employees -> payroll [label="1 - n"];
+  attendance -> audit [label="1 - n (lịch sử)"];
+}

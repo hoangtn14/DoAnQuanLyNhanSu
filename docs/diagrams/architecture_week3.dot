@@ -1,0 +1,17 @@
+digraph HRFlowArchitecture {
+  graph [rankdir=LR, bgcolor="white", pad="0.25", nodesep="0.45", ranksep="0.65", fontname="DejaVu Sans", label="Kiến trúc xử lý tính công theo ca – HRFlow (tuần 3)", labelloc=t, fontsize=18];
+  node [shape=box, style="rounded,filled", fillcolor="#F1F5F9", color="#64748B", fontname="DejaVu Sans", fontsize=11, margin="0.18,0.12"];
+  edge [color="#64748B", penwidth=1.2, arrowsize=0.8, fontname="DejaVu Sans", fontsize=9];
+  user [label="Người dùng\nAdmin / HR / Manager / Employee", fillcolor="#DBEAFE"];
+  ui [label="Frontend\nHTML / CSS / JavaScript", fillcolor="#E0F2FE"];
+  api [label="PHP API\nXác thực · Phân quyền\nKiểm tra đầu vào", fillcolor="#DCFCE7"];
+  engine [label="Bộ tính giờ công\napi/attendance_engine.php\nGiao khoảng · Trừ nghỉ · Trạng thái", fillcolor="#FEF3C7"];
+  db [shape=cylinder, label="MySQL / MariaDB\nemployees · work_shifts\nwork_schedule · attendance\npayroll · audit", fillcolor="#F3E8FF"];
+  user -> ui [label="Thao tác"];
+  ui -> api [label="HTTP / JSON"];
+  api -> db [label="Đọc ca & lịch\nGhi chấm công"];
+  db -> api [label="Dữ liệu nghiệp vụ"];
+  api -> engine [label="Dữ liệu giờ vào/ra\n+ cấu hình ca"];
+  engine -> api [label="Phút công · OT\nđến muộn · về sớm"];
+  api -> ui [label="JSON kết quả"];
+}

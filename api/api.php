@@ -20,6 +20,7 @@ header('Cache-Control: no-store, no-cache, must-revalidate, max-age=0');
 header('Pragma: no-cache');
 
 require_once __DIR__ . '/../config/database.php';
+require_once __DIR__ . '/attendance_engine.php';
 
 // Tự tạo bảng phiên đăng nhập để không phải cập nhật SQL thủ công cho cơ sở dữ liệu cũ.
 // Chỉ lưu mã băm; mã gốc ở sessionStorage của từng tab.
@@ -36,8 +37,6 @@ $pdo->exec("CREATE TABLE IF NOT EXISTS hrflow_sessions (
 // Xóa mã phiên hết hạn, bao gồm phiên còn sót lại từ các tab đã đóng.
 $pdo->exec('DELETE FROM hrflow_sessions WHERE expires_at < NOW()');
 
-const CHECK_IN_DEADLINE = '08:00:00';
-const CHECK_OUT_DEADLINE = '17:00:00';
 // QUY TẮC TÍNH LƯƠNG THEO GIỜ (điều chỉnh được theo quy chế công ty):
 // Lương giờ = lương cơ bản tháng / (26 ngày tiêu chuẩn × 8 giờ/ngày).
 // Khung giờ thường: 08:00–12:00, 13:00–17:00; nghỉ trưa 12:00–13:00 không tính công.
@@ -312,61 +311,124 @@ function timeToSeconds(?string $value): ?int
     return ($hours * 3600) + ($minutes * 60) + $seconds;
 }
 
-/**
- * Tính số phút làm việc thường trong khung 08:00-17:00, trừ nghỉ trưa 12:00-13:00.
- * Chỉ tính khi có đầy đủ giờ vào và giờ ra; không trả lương cho trạng thái vắng/nghỉ.
- * Đến trước 08:00 không cộng thêm giờ thường, về sau 17:00 tính riêng là tăng ca.
- */
-function regularWorkMinutesFromTime(?string $checkIn, ?string $checkOut, string $status): int
+/** Ca hành chính dùng làm mặc định khi nhân viên chưa được phân ca trong ngày. */
+function defaultAttendanceShift(): array
 {
-    if (in_array($status, ['absent', 'leave'], true)) {
-        return 0;
-    }
-
-    $start = timeToSeconds($checkIn);
-    $end = timeToSeconds($checkOut);
-    if ($start === null || $end === null || $end <= $start) {
-        return 0;
-    }
-
-    $morningStart = 8 * 3600;
-    $lunchStart = 12 * 3600;
-    $lunchEnd = 13 * 3600;
-    $regularEnd = 17 * 3600;
-
-    // Lấy số giây thực tế giao với hai ca làm việc; đến trước 08:00 không tăng giờ thường.
-    $morning = max(0, min($end, $lunchStart) - max($start, $morningStart));
-    $afternoon = max(0, min($end, $regularEnd) - max($start, $lunchEnd));
-
-    return min(STANDARD_DAILY_WORK_HOURS * 60, (int) floor(($morning + $afternoon) / 60));
+    return [
+        'scheduled_shift_id' => null,
+        'shift_name' => 'Ca hành chính mặc định',
+        'start_time' => '08:00:00',
+        'end_time' => '17:00:00',
+        'break_start' => '12:00:00',
+        'break_end' => '13:00:00',
+        'break_minutes' => 60,
+        'source' => 'default',
+    ];
 }
 
-/** Tổng hợp tiền lương thường và tiền tăng ca theo số phút làm thực tế trong tháng. */
+/** Lấy cấu hình ca đã phân từ một dòng truy vấn chấm công; không có thì dùng ca mặc định. */
+function attendanceShiftFromRow(array $row): array
+{
+    if (empty($row['scheduled_shift_id'])) {
+        return defaultAttendanceShift();
+    }
+
+    return [
+        'scheduled_shift_id' => (int) $row['scheduled_shift_id'],
+        'shift_name' => (string) ($row['shift_name'] ?? 'Ca đã phân'),
+        'start_time' => (string) ($row['shift_start_time'] ?? ''),
+        'end_time' => (string) ($row['shift_end_time'] ?? ''),
+        'break_start' => $row['shift_break_start'] ?? null,
+        'break_end' => $row['shift_break_end'] ?? null,
+        'break_minutes' => (int) ($row['shift_break_minutes'] ?? 0),
+        'source' => 'schedule',
+    ];
+}
+
+/** Tra cứu ca làm của một nhân viên trong một ngày; nếu chưa phân thì dùng ca hành chính. */
+function attendanceShiftForDate(PDO $pdo, int $employeeId, string $workDate): array
+{
+    $statement = $pdo->prepare(
+        'SELECT w.id AS scheduled_shift_id, w.name AS shift_name,
+                w.start_time AS shift_start_time, w.end_time AS shift_end_time,
+                w.break_start AS shift_break_start, w.break_end AS shift_break_end,
+                w.break_minutes AS shift_break_minutes
+         FROM work_schedule s
+         INNER JOIN work_shifts w ON w.id = s.shift_id
+         WHERE s.employee_id = ? AND s.work_date = ?
+         LIMIT 1'
+    );
+    $statement->execute([$employeeId, $workDate]);
+    $row = $statement->fetch(PDO::FETCH_ASSOC);
+
+    return $row ? attendanceShiftFromRow($row) : defaultAttendanceShift();
+}
+
+/** Tự xác định trạng thái chấm công theo giờ bắt đầu của ca được phân. */
+function attendanceStatusFromInput(string $requestedStatus, ?string $checkIn, array $shift): string
+{
+    if (in_array($requestedStatus, ['absent', 'leave'], true)) {
+        return $requestedStatus;
+    }
+
+    if ($checkIn === null || trim($checkIn) === '') {
+        return $requestedStatus === 'auto' ? 'absent' : $requestedStatus;
+    }
+
+    $checkInSeconds = timeToSeconds($checkIn);
+    $shiftStartSeconds = timeToSeconds((string) ($shift['start_time'] ?? ''));
+    if ($checkInSeconds === null || $shiftStartSeconds === null) {
+        return 'present';
+    }
+
+    return $checkInSeconds > $shiftStartSeconds ? 'late' : 'present';
+}
+
+/** Tổng hợp lương theo giờ thực tế và ca làm được phân trong từng ngày của tháng. */
 function monthlyHourlySummary(PDO $pdo, int $employeeId, string $month, float $monthlyBaseSalary): array
 {
     $hourlyRate = max(0, $monthlyBaseSalary) / (STANDARD_MONTHLY_WORK_DAYS * STANDARD_DAILY_WORK_HOURS);
     $regularMinutes = 0;
     $overtimeMinutes = 0;
+    $invalidAttendanceRecords = 0;
 
     if ($employeeId > 0 && validMonth($month)) {
         [$monthStart, $monthEnd] = monthStartEnd($month);
         $statement = $pdo->prepare(
-            'SELECT check_in, check_out, status FROM attendance
-             WHERE employee_id = ? AND work_date >= ? AND work_date < ?
-               AND check_in IS NOT NULL AND check_out IS NOT NULL',
+            'SELECT a.check_in, a.check_out, a.status,
+                    w.id AS scheduled_shift_id, w.name AS shift_name,
+                    w.start_time AS shift_start_time, w.end_time AS shift_end_time,
+                    w.break_start AS shift_break_start, w.break_end AS shift_break_end,
+                    w.break_minutes AS shift_break_minutes
+             FROM attendance a
+             LEFT JOIN work_schedule s
+               ON s.employee_id = a.employee_id AND s.work_date = a.work_date
+             LEFT JOIN work_shifts w ON w.id = s.shift_id
+             WHERE a.employee_id = ? AND a.work_date >= ? AND a.work_date < ?'
         );
         $statement->execute([$employeeId, $monthStart, $monthEnd]);
-        foreach ($statement->fetchAll() as $record) {
-            $checkIn = (string) $record['check_in'];
-            $checkOut = (string) $record['check_out'];
-            $status = (string) $record['status'];
-            $regularMinutes += regularWorkMinutesFromTime($checkIn, $checkOut, $status);
-            $overtimeMinutes += overtimeMinutesFromTime($checkIn, $checkOut, $status);
+
+        foreach ($statement->fetchAll(PDO::FETCH_ASSOC) as $record) {
+            $shift = attendanceShiftFromRow($record);
+            $calculation = hrflowCalculateStandardShift(
+                isset($record['check_in']) ? (string) $record['check_in'] : null,
+                isset($record['check_out']) ? (string) $record['check_out'] : null,
+                (string) ($record['status'] ?? 'present'),
+                $shift,
+            );
+
+            if (!$calculation['is_valid']) {
+                if (!empty($record['check_in']) || !empty($record['check_out'])) {
+                    $invalidAttendanceRecords++;
+                }
+                continue;
+            }
+
+            $regularMinutes += (int) $calculation['regular_minutes'];
+            $overtimeMinutes += (int) $calculation['overtime_minutes'];
         }
     }
 
-    // Quy đổi số phút công thành giờ ở bước tính tiền để giữ độ chính xác.
-    // Ví dụ 7 giờ 30 phút = 7,5 giờ, không bị làm tròn thành một ngày công.
     return [
         'hourly_rate' => round($hourlyRate, 2),
         'regular_minutes' => $regularMinutes,
@@ -375,33 +437,11 @@ function monthlyHourlySummary(PDO $pdo, int $employeeId, string $month, float $m
         'overtime_minutes' => $overtimeMinutes,
         'overtime_hours' => round($overtimeMinutes / 60, 2),
         'overtime_pay' => round($hourlyRate * OVERTIME_MULTIPLIER * ($overtimeMinutes / 60), 0),
+        'invalid_attendance_records' => $invalidAttendanceRecords,
     ];
 }
 
-function overtimeMinutesFromTime(?string $checkIn, ?string $checkOut, string $status): int
-{
-    if (
-        $checkIn === null || $checkOut === null
-        || in_array($status, ['absent', 'leave'], true)
-    ) {
-        return 0;
-    }
-
-    $checkOutSeconds = timeToSeconds($checkOut);
-    $standardEndSeconds = timeToSeconds(CHECK_OUT_DEADLINE);
-
-    $checkInSeconds = timeToSeconds($checkIn);
-    if (
-        $checkInSeconds === null || $checkOutSeconds === null || $standardEndSeconds === null
-        || $checkOutSeconds <= $standardEndSeconds || $checkOutSeconds <= $checkInSeconds
-    ) {
-        return 0;
-    }
-
-    // Không tính khoảng thời gian trước khi nhân viên thực sự vào làm.
-    return (int) floor(($checkOutSeconds - max($standardEndSeconds, $checkInSeconds)) / 60);
-}
-
+/** Tổng hợp tiền tăng ca từ số phút đã được bộ tính ca xác định. */
 function overtimeSummaryFromMinutes(int $minutes, float $monthlyBaseSalary): array
 {
     $minutes = max(0, $minutes);
@@ -416,48 +456,38 @@ function overtimeSummaryFromMinutes(int $minutes, float $monthlyBaseSalary): arr
     ];
 }
 
-/** Bổ sung phân loại giờ đến, giờ về, giờ thường và tăng ca cho một dòng chấm công. */
+/** Bổ sung phân loại thời gian và tiền công cho một dòng chấm công. */
 function attendanceDetails(array $row, float $monthlyBaseSalary): array
 {
     $checkIn = isset($row['check_in']) ? (string) $row['check_in'] : null;
     $checkOut = isset($row['check_out']) ? (string) $row['check_out'] : null;
-    $inSeconds = timeToSeconds($checkIn);
-    $outSeconds = timeToSeconds($checkOut);
-    $startSeconds = timeToSeconds(CHECK_IN_DEADLINE);
-    $endSeconds = timeToSeconds(CHECK_OUT_DEADLINE);
+    $shift = attendanceShiftFromRow($row);
+    $calculation = hrflowCalculateStandardShift(
+        $checkIn,
+        $checkOut,
+        (string) ($row['status'] ?? 'present'),
+        $shift,
+    );
 
-    if ($inSeconds === null) {
-        $arrivalStatus = 'not_checked';
-    } elseif ($inSeconds < $startSeconds) {
-        $arrivalStatus = 'early';
-    } elseif ($inSeconds > $startSeconds) {
-        $arrivalStatus = 'late';
-    } else {
-        $arrivalStatus = 'ontime';
-    }
-
-    if ($outSeconds === null) {
-        $departureStatus = 'not_checked';
-    } elseif ($outSeconds < $endSeconds) {
-        $departureStatus = 'early_departure';
-    } elseif ($outSeconds > $endSeconds) {
-        $departureStatus = 'overtime';
-    } else {
-        $departureStatus = 'ontime_departure';
-    }
-
-    $regularMinutes = regularWorkMinutesFromTime($checkIn, $checkOut, (string) ($row['status'] ?? 'present'));
+    $regularMinutes = $calculation['is_valid'] ? (int) $calculation['regular_minutes'] : 0;
+    $overtimeMinutes = $calculation['is_valid'] ? (int) $calculation['overtime_minutes'] : 0;
     $hourlyRate = max(0, $monthlyBaseSalary) / (STANDARD_MONTHLY_WORK_DAYS * STANDARD_DAILY_WORK_HOURS);
-    $overtimeMinutes = overtimeMinutesFromTime($checkIn, $checkOut, (string) ($row['status'] ?? 'present'));
     $overtime = overtimeSummaryFromMinutes($overtimeMinutes, $monthlyBaseSalary);
-    $earlyDepartureMinutes = ($outSeconds !== null && $outSeconds < $endSeconds)
-        ? (int) floor(($endSeconds - $outSeconds) / 60)
-        : 0;
 
     return array_merge($row, [
-        'arrival_status' => $arrivalStatus,
-        'departure_status' => $departureStatus,
-        'early_departure_minutes' => $earlyDepartureMinutes,
+        'shift_name' => $shift['shift_name'],
+        'shift_start_time' => $shift['start_time'],
+        'shift_end_time' => $shift['end_time'],
+        'shift_break_start' => $shift['break_start'],
+        'shift_break_end' => $shift['break_end'],
+        'shift_source' => $shift['source'],
+        'calculation_status' => $calculation['is_valid'] ? 'valid' : 'invalid',
+        'calculation_error' => $calculation['error_message'],
+        'scheduled_minutes' => $calculation['scheduled_minutes'],
+        'arrival_status' => $calculation['arrival_status'],
+        'departure_status' => $calculation['departure_status'],
+        'late_minutes' => $calculation['late_minutes'],
+        'early_departure_minutes' => $calculation['early_departure_minutes'],
         'regular_minutes' => $regularMinutes,
         'regular_hours' => round($regularMinutes / 60, 2),
         'regular_pay' => round($hourlyRate * ($regularMinutes / 60), 0),
@@ -740,12 +770,16 @@ try {
         [$monthStart, $monthEnd] = monthStartEnd($month);
 
         $attendanceStatement = $pdo->prepare(
-            'SELECT id, work_date, check_in, check_out, status, note
-             FROM attendance
-             WHERE employee_id = ?
-               AND work_date >= ?
-               AND work_date < ?
-             ORDER BY work_date DESC',
+            'SELECT a.id, a.work_date, a.check_in, a.check_out, a.status, a.note,
+                    w.id AS scheduled_shift_id, w.name AS shift_name,
+                    w.start_time AS shift_start_time, w.end_time AS shift_end_time,
+                    w.break_start AS shift_break_start, w.break_end AS shift_break_end,
+                    w.break_minutes AS shift_break_minutes
+             FROM attendance a
+             LEFT JOIN work_schedule s ON s.employee_id = a.employee_id AND s.work_date = a.work_date
+             LEFT JOIN work_shifts w ON w.id = s.shift_id
+             WHERE a.employee_id = ? AND a.work_date >= ? AND a.work_date < ?
+             ORDER BY a.work_date DESC',
         );
         $attendanceStatement->execute([(int) $employee['id'], $monthStart, $monthEnd]);
         $attendance = $attendanceStatement->fetchAll();
@@ -762,9 +796,15 @@ try {
         }
 
         $todayStatement = $pdo->prepare(
-            'SELECT id, work_date, check_in, check_out, status, note
-             FROM attendance
-             WHERE employee_id = ? AND work_date = ?
+            'SELECT a.id, a.work_date, a.check_in, a.check_out, a.status, a.note,
+                    w.id AS scheduled_shift_id, w.name AS shift_name,
+                    w.start_time AS shift_start_time, w.end_time AS shift_end_time,
+                    w.break_start AS shift_break_start, w.break_end AS shift_break_end,
+                    w.break_minutes AS shift_break_minutes
+             FROM attendance a
+             LEFT JOIN work_schedule s ON s.employee_id = a.employee_id AND s.work_date = a.work_date
+             LEFT JOIN work_shifts w ON w.id = s.shift_id
+             WHERE a.employee_id = ? AND a.work_date = ?
              LIMIT 1',
         );
         $todayStatement->execute([(int) $employee['id'], $today]);
@@ -826,6 +866,7 @@ try {
             'regular_hours' => $monthSummary['regular_hours'],
             'regular_pay' => $monthSummary['regular_pay'],
             'hourly_rate' => $monthSummary['hourly_rate'],
+            'invalid_attendance_records' => $monthSummary['invalid_attendance_records'],
             'today' => $today,
             'today_attendance' => $todayAttendance,
             'attendance' => $attendance,
@@ -859,7 +900,8 @@ try {
             responseJson(['error' => 'Bạn đã chấm công vào hôm nay.'], 409);
         }
 
-        $status = timeToSeconds($now) > timeToSeconds(CHECK_IN_DEADLINE) ? 'late' : 'present';
+        $todayShift = attendanceShiftForDate($pdo, (int) $employee['id'], $today);
+        $status = attendanceStatusFromInput('auto', $now, $todayShift);
 
         $pdo->beginTransaction();
         try {
@@ -929,11 +971,21 @@ try {
             if ($pdo->inTransaction()) $pdo->rollBack();
             throw $exception;
         }
-        $checkoutMetrics = attendanceDetails([
+        $todayShift = attendanceShiftForDate($pdo, (int) $employee['id'], $today);
+        $checkoutRow = array_merge([
             'check_in' => $existing['check_in'],
             'check_out' => $now,
-            'status' => timeToSeconds((string) $existing['check_in']) > timeToSeconds(CHECK_IN_DEADLINE) ? 'late' : 'present',
-        ], (float) $employee['base_salary']);
+            'status' => attendanceStatusFromInput('auto', (string) $existing['check_in'], $todayShift),
+        ], [
+            'scheduled_shift_id' => $todayShift['scheduled_shift_id'],
+            'shift_name' => $todayShift['shift_name'],
+            'shift_start_time' => $todayShift['start_time'],
+            'shift_end_time' => $todayShift['end_time'],
+            'shift_break_start' => $todayShift['break_start'],
+            'shift_break_end' => $todayShift['break_end'],
+            'shift_break_minutes' => $todayShift['break_minutes'],
+        ]);
+        $checkoutMetrics = attendanceDetails($checkoutRow, (float) $employee['base_salary']);
 
         responseJson([
             'ok' => true,
@@ -1344,9 +1396,15 @@ try {
                 }
                 $where = $conditions ? 'WHERE ' . implode(' AND ', $conditions) : '';
                 $statement = $pdo->prepare(
-                    "SELECT a.*, e.code, e.full_name AS employee_name, e.base_salary
+                    "SELECT a.*, e.code, e.full_name AS employee_name, e.base_salary,
+                            w.id AS scheduled_shift_id, w.name AS shift_name,
+                            w.start_time AS shift_start_time, w.end_time AS shift_end_time,
+                            w.break_start AS shift_break_start, w.break_end AS shift_break_end,
+                            w.break_minutes AS shift_break_minutes
                      FROM attendance a
                      JOIN employees e ON e.id = a.employee_id
+                     LEFT JOIN work_schedule s ON s.employee_id = a.employee_id AND s.work_date = a.work_date
+                     LEFT JOIN work_shifts w ON w.id = s.shift_id
                      $where
                      ORDER BY a.work_date ASC, a.id ASC",
                 );
@@ -1364,8 +1422,14 @@ try {
 
             // Khi Manager không chọn bộ lọc, chỉ trả dữ liệu phòng ban được giao.
             if ($requester['role'] === 'manager') {
-                $statement = $pdo->prepare('SELECT a.*, e.code, e.full_name AS employee_name, e.base_salary
+                $statement = $pdo->prepare('SELECT a.*, e.code, e.full_name AS employee_name, e.base_salary,
+                     w.id AS scheduled_shift_id, w.name AS shift_name,
+                     w.start_time AS shift_start_time, w.end_time AS shift_end_time,
+                     w.break_start AS shift_break_start, w.break_end AS shift_break_end,
+                     w.break_minutes AS shift_break_minutes
                      FROM attendance a JOIN employees e ON e.id = a.employee_id
+                     LEFT JOIN work_schedule s ON s.employee_id = a.employee_id AND s.work_date = a.work_date
+                     LEFT JOIN work_shifts w ON w.id = s.shift_id
                      WHERE e.department_id = ? ORDER BY a.work_date DESC, a.id DESC');
                 $statement->execute([managerDepartmentId($pdo, $requester)]);
                 $rows = array_map(static function (array $row): array {
@@ -1377,9 +1441,15 @@ try {
             }
             // Tương thích với các màn hình cũ: khi không truyền bộ lọc, trả toàn bộ dữ liệu.
             $statement = $pdo->query(
-                'SELECT a.*, e.code, e.full_name AS employee_name, e.base_salary
+                'SELECT a.*, e.code, e.full_name AS employee_name, e.base_salary,
+                        w.id AS scheduled_shift_id, w.name AS shift_name,
+                        w.start_time AS shift_start_time, w.end_time AS shift_end_time,
+                        w.break_start AS shift_break_start, w.break_end AS shift_break_end,
+                        w.break_minutes AS shift_break_minutes
                  FROM attendance a
                  JOIN employees e ON e.id = a.employee_id
+                 LEFT JOIN work_schedule s ON s.employee_id = a.employee_id AND s.work_date = a.work_date
+                 LEFT JOIN work_shifts w ON w.id = s.shift_id
                  ORDER BY a.work_date DESC, a.id DESC',
             );
             $rows = $statement->fetchAll();
@@ -1462,15 +1532,8 @@ try {
                 responseJson(['error' => 'Nhân viên đã có bản ghi chấm công trong ngày này.'], 409);
             }
 
-            if (in_array($requestedStatus, ['absent', 'leave'], true)) {
-                $status = $requestedStatus;
-            } elseif ($checkIn !== null) {
-                $status = timeToSeconds($checkIn) > timeToSeconds(CHECK_IN_DEADLINE)
-                    ? 'late'
-                    : 'present';
-            } else {
-                $status = 'absent';
-            }
+            $targetShift = attendanceShiftForDate($pdo, $employeeId, $workDate);
+            $status = attendanceStatusFromInput($requestedStatus, $checkIn, $targetShift);
 
             // Cập nhật chấm công và ghi lịch sử trong cùng một transaction.
             $pdo->beginTransaction();
@@ -1545,13 +1608,8 @@ try {
                 responseJson(['error' => 'Trạng thái chấm công không hợp lệ.'], 422);
             }
 
-            if (in_array($status, ['absent', 'leave'], true)) {
-                // Vắng/nghỉ là trạng thái quản lý chủ động chọn.
-            } elseif ($checkIn !== null) {
-                $status = timeToSeconds($checkIn) > timeToSeconds(CHECK_IN_DEADLINE) ? 'late' : 'present';
-            } elseif ($status === 'auto') {
-                $status = 'absent';
-            }
+            $targetShift = attendanceShiftForDate($pdo, $employeeId, $workDate);
+            $status = attendanceStatusFromInput($status, $checkIn, $targetShift);
 
             if (isMonthPayrollLocked($pdo, $employeeId, substr($workDate, 0, 7)) && $requester['role'] !== 'admin') {
                 errorResponse('Kỳ lương đã khóa; không thể thêm chấm công vào kỳ này.', 423);
@@ -1712,8 +1770,8 @@ try {
     // =========================================================================
 
     // =========================================================================
-    // CA LÀM VIỆC VÀ LỊCH LÀM: phân quyền theo phòng ban cho Manager.
-    // Lịch dùng để lập kế hoạch; chưa tự thay đổi công thức lương 08:00–17:00.
+    // CA LÀM VIỆC VÀ LỊCH LÀM: cấu hình khung ca, khung nghỉ và phân ca.
+    // Bộ tính công tuần 4 sử dụng ca được phân; ngày chưa phân ca dùng ca mặc định.
     // =========================================================================
     if ($action === 'work-shifts') {
         $requester = requireAuth($pdo);
@@ -1728,35 +1786,90 @@ try {
             $name = trim((string) ($body['name'] ?? ''));
             $start = trim((string) ($body['start_time'] ?? ''));
             $end = trim((string) ($body['end_time'] ?? ''));
-            $break = intValue($body['break_minutes'] ?? 0);
+            $breakMode = intValue($body['break_mode'] ?? 1);
+            $breakStart = normalizeNullableString($body['break_start'] ?? null, 8);
+            $breakEnd = normalizeNullableString($body['break_end'] ?? null, 8);
             $active = intValue($body['active'] ?? 1) ? 1 : 0;
+            if (!in_array($breakMode, [0, 1], true)) {
+                errorResponse('Chế độ nghỉ giữa ca không hợp lệ.', 422);
+            }
+            if ($breakMode === 0) {
+                $breakStart = null;
+                $breakEnd = null;
+            }
+            $startSeconds = timeToSeconds($start);
+            $endSeconds = timeToSeconds($end);
             if (!preg_match('/^[A-Z0-9_-]{2,30}$/', $code) || mb_strlen($name) < 2 || mb_strlen($name) > 100
-                || !validTime($start) || !validTime($end) || $start === '' || $end === ''
-                || timeToSeconds($start) >= timeToSeconds($end) || $break < 0
-                || $break >= (timeToSeconds($end) - timeToSeconds($start))/60) {
-                errorResponse('Ca làm không hợp lệ. Ca phải bắt đầu trước khi kết thúc trong cùng ngày.', 422);
+                || $startSeconds === null || $endSeconds === null || $endSeconds <= $startSeconds) {
+                errorResponse('Ca làm không hợp lệ. Tuần 4 chỉ hỗ trợ ca bắt đầu và kết thúc trong cùng ngày.', 422);
+            }
+            if ($breakMode === 1 && ($breakStart === null || $breakEnd === null)) {
+                errorResponse('Ca đã bật nghỉ giữa ca: cần nhập cả giờ bắt đầu và giờ kết thúc nghỉ.', 422);
+            }
+            $break = 0;
+            if ($breakMode === 1 && $breakStart !== null && $breakEnd !== null) {
+                $breakStartSeconds = timeToSeconds($breakStart);
+                $breakEndSeconds = timeToSeconds($breakEnd);
+                if ($breakStartSeconds === null || $breakEndSeconds === null
+                    || $breakEndSeconds <= $breakStartSeconds
+                    || $breakStartSeconds < $startSeconds || $breakEndSeconds > $endSeconds) {
+                    errorResponse('Khoảng nghỉ phải hợp lệ và nằm hoàn toàn trong thời gian ca làm.', 422);
+                }
+                $break = (int) floor(($breakEndSeconds - $breakStartSeconds) / 60);
             }
             try {
                 if ($method === 'POST') {
                     $stmt = $pdo->prepare('INSERT INTO work_shifts
-                        (code,name,start_time,end_time,break_minutes,active) VALUES (?,?,?,?,?,?)');
-                    $stmt->execute([$code,$name,$start,$end,$break,$active]);
-                } else {
-                    $id = intValue($body['id'] ?? 0);
-                    if ($id <= 0) errorResponse('Thiếu ID ca làm.', 422);
-                    $stmt = $pdo->prepare('UPDATE work_shifts SET code=?,name=?,start_time=?,end_time=?,break_minutes=?,active=? WHERE id=?');
-                    $stmt->execute([$code,$name,$start,$end,$break,$active,$id]);
+                        (code,name,start_time,end_time,break_start,break_end,break_minutes,active)
+                        VALUES (?,?,?,?,?,?,?,?)');
+                    $stmt->execute([$code,$name,$start,$end,$breakStart,$breakEnd,$break,$active]);
+                    responseJson(['ok' => true, 'message' => 'Đã tạo ca làm.']);
+                }
+
+                $id = intValue($body['id'] ?? 0);
+                if ($id <= 0) errorResponse('Thiếu ID ca làm.', 422);
+                $pdo->beginTransaction();
+                try {
+                    $stmt = $pdo->prepare('UPDATE work_shifts
+                        SET code=?,name=?,start_time=?,end_time=?,break_start=?,break_end=?,break_minutes=?,active=?
+                        WHERE id=?');
+                    $stmt->execute([$code,$name,$start,$end,$breakStart,$breakEnd,$break,$active,$id]);
                     if (!$stmt->rowCount()) {
                         $check = $pdo->prepare('SELECT id FROM work_shifts WHERE id=?');
                         $check->execute([$id]);
-                        if (!$check->fetchColumn()) errorResponse('Ca làm không tồn tại.', 404);
+                        if (!$check->fetchColumn()) {
+                            if ($pdo->inTransaction()) $pdo->rollBack();
+                            errorResponse('Ca làm không tồn tại.', 404);
+                        }
                     }
+
+                    // Cập nhật cấu hình ca có thể ảnh hưởng đến nhiều kỳ Nháp đã có chấm công.
+                    $affectedStatement = $pdo->prepare(
+                        "SELECT DISTINCT a.employee_id, DATE_FORMAT(a.work_date, '%Y-%m') AS pay_month
+                         FROM work_schedule s
+                         INNER JOIN attendance a
+                           ON a.employee_id = s.employee_id AND a.work_date = s.work_date
+                         WHERE s.shift_id = ?"
+                    );
+                    $affectedStatement->execute([$id]);
+                    $payrollSync = [];
+                    foreach ($affectedStatement->fetchAll(PDO::FETCH_ASSOC) as $affectedRow) {
+                        $payrollSync[] = syncDraftPayrollAfterAttendance(
+                            $pdo,
+                            (int) $affectedRow['employee_id'],
+                            (string) $affectedRow['pay_month'],
+                        );
+                    }
+                    $pdo->commit();
+                } catch (Throwable $exception) {
+                    if ($pdo->inTransaction()) $pdo->rollBack();
+                    throw $exception;
                 }
+                responseJson(['ok' => true, 'message' => 'Đã cập nhật ca và đồng bộ các kỳ lương Nháp bị ảnh hưởng.', 'payroll_sync' => $payrollSync]);
             } catch (PDOException $e) {
                 if (($e->errorInfo[1] ?? 0) == 1062) errorResponse('Mã ca làm đã tồn tại.', 409);
                 throw $e;
             }
-            responseJson(['ok'=>true]);
         }
         errorResponse('Phương thức không được hỗ trợ.', 405);
     }
@@ -1788,7 +1901,8 @@ try {
             }
             $where = implode(' AND ', $conditions);
             $stmt = $pdo->prepare("SELECT s.*, e.code AS employee_code, e.full_name AS employee_name,
-                  w.code AS shift_code, w.name AS shift_name, w.start_time, w.end_time, w.break_minutes
+                  w.code AS shift_code, w.name AS shift_name, w.start_time, w.end_time,
+                  w.break_start, w.break_end, w.break_minutes
                   FROM work_schedule s JOIN employees e ON e.id=s.employee_id
                   JOIN work_shifts w ON w.id=s.shift_id WHERE $where
                   ORDER BY s.work_date, e.code");
@@ -1805,9 +1919,21 @@ try {
             if (!employeeExists($pdo,$employeeId) || !validDate($date) || $shiftId<=0) {
                 errorResponse('Vui lòng chọn đúng nhân viên, ngày và ca làm.', 422);
             }
-            $check = $pdo->prepare('SELECT id FROM work_shifts WHERE id=? AND active=1');
+            $check = $pdo->prepare('SELECT id, name, start_time, end_time, break_start, break_end, break_minutes
+                FROM work_shifts WHERE id=? AND active=1');
             $check->execute([$shiftId]);
-            if (!$check->fetchColumn()) errorResponse('Ca làm không tồn tại hoặc đã ngừng dùng.', 422);
+            $shiftConfig = $check->fetch(PDO::FETCH_ASSOC);
+            if (!$shiftConfig) errorResponse('Ca làm không tồn tại hoặc đã ngừng dùng.', 422);
+            $shiftValidation = hrflowCalculateStandardShift(null, null, 'present', [
+                'start_time' => $shiftConfig['start_time'],
+                'end_time' => $shiftConfig['end_time'],
+                'break_start' => $shiftConfig['break_start'],
+                'break_end' => $shiftConfig['break_end'],
+                'break_minutes' => $shiftConfig['break_minutes'],
+            ]);
+            if (!$shiftValidation['is_valid']) {
+                errorResponse('Không thể phân ca vì cấu hình ca chưa hợp lệ: ' . $shiftValidation['error_message'], 422);
+            }
             $note = normalizeNullableString($body['note'] ?? null,255);
             $toDate = trim((string) ($body['to_date'] ?? $date));
             $skipWeekends = !empty($body['skip_weekends']);
@@ -1824,30 +1950,46 @@ try {
                 ON DUPLICATE KEY UPDATE shift_id=VALUES(shift_id),note=VALUES(note),
                   assigned_by=VALUES(assigned_by)');
             $assigned = 0;
+            $affectedMonths = [];
             $pdo->beginTransaction();
             try {
                 for ($day = $from; $day <= $to; $day = $day->modify('+1 day')) {
                     if ($skipWeekends && (int) $day->format('N') >= 6) continue;
-                    $stmt->execute([$employeeId,$day->format('Y-m-d'),$shiftId,$note,(int)$requester['id']]);
+                    $workDate = $day->format('Y-m-d');
+                    $stmt->execute([$employeeId,$workDate,$shiftId,$note,(int)$requester['id']]);
+                    $affectedMonths[substr($workDate, 0, 7)] = true;
                     $assigned++;
+                }
+                $payrollSync = [];
+                foreach (array_keys($affectedMonths) as $affectedMonth) {
+                    $payrollSync[] = syncDraftPayrollAfterAttendance($pdo, $employeeId, $affectedMonth);
                 }
                 $pdo->commit();
             } catch (Throwable $e) {
                 if ($pdo->inTransaction()) $pdo->rollBack();
                 throw $e;
             }
-            responseJson(['ok'=>true, 'message'=>"Đã phân công $assigned ngày làm việc.", 'assigned_days'=>$assigned]);
+            responseJson(['ok'=>true, 'message'=>"Đã phân công $assigned ngày làm việc và đồng bộ kỳ lương Nháp bị ảnh hưởng.", 'assigned_days'=>$assigned, 'payroll_sync'=>$payrollSync]);
         }
         if ($method === 'DELETE') {
             $id = intValue($_GET['id'] ?? 0);
-            $stmt = $pdo->prepare('SELECT employee_id FROM work_schedule WHERE id=?');
+            $stmt = $pdo->prepare('SELECT employee_id, work_date FROM work_schedule WHERE id=?');
             $stmt->execute([$id]);
-            $employeeId = (int) $stmt->fetchColumn();
-            if (!$employeeId) errorResponse('Không tìm thấy lịch làm.',404);
+            $schedule = $stmt->fetch(PDO::FETCH_ASSOC);
+            if (!$schedule) errorResponse('Không tìm thấy lịch làm.',404);
+            $employeeId = (int) $schedule['employee_id'];
             assertEmployeeScope($pdo,$requester,$employeeId);
-            $stmt = $pdo->prepare('DELETE FROM work_schedule WHERE id=?');
-            $stmt->execute([$id]);
-            responseJson(['ok'=>true]);
+            $pdo->beginTransaction();
+            try {
+                $delete = $pdo->prepare('DELETE FROM work_schedule WHERE id=?');
+                $delete->execute([$id]);
+                $payrollSync = syncDraftPayrollAfterAttendance($pdo, $employeeId, substr((string) $schedule['work_date'], 0, 7));
+                $pdo->commit();
+            } catch (Throwable $exception) {
+                if ($pdo->inTransaction()) $pdo->rollBack();
+                throw $exception;
+            }
+            responseJson(['ok'=>true, 'payroll_sync'=>$payrollSync]);
         }
         errorResponse('Phương thức không được hỗ trợ.',405);
     }

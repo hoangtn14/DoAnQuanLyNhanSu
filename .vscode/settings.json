@@ -1,0 +1,14 @@
+{
+  "editor.formatOnSave": false,
+  "editor.wordWrap": "on",
+  "editor.tabSize": 2,
+  "files.encoding": "utf8",
+  "files.insertFinalNewline": true,
+  "files.trimTrailingWhitespace": true,
+  "[php]": {
+    "editor.tabSize": 4
+  },
+  "[sql]": {
+    "editor.tabSize": 4
+  }
+}

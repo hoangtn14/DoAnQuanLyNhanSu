@@ -10,10 +10,10 @@ declare(strict_types=1);
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <meta name="description" content="HRFlow - Hệ thống quản lý nhân sự">
     <title>HRFlow - Quản lý nhân sự</title>
-    <link rel="stylesheet" href="assets/style.css?v=20261028-sync-attendance-status-fix-v1">
+    <link rel="stylesheet" href="assets/style.css?v=20261219-attendance-engine-v1">
 </head>
 <body>
     <div id="app" aria-live="polite"></div>
-    <script src="assets/app.js?v=20261028-sync" defer></script>
+    <script src="assets/app.js?v=20261219-attendance-engine-v1" defer></script>
 </body>
 </html>

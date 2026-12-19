@@ -634,6 +634,8 @@ function attendanceView() {
   const earlyDays = attendance.filter((item) => item.arrival_status === 'early').length;
   const lateDays = attendance.filter((item) => item.arrival_status === 'late' || item.status === 'late').length;
   const earlyDepartureDays = attendance.filter((item) => item.departure_status === 'early_departure').length;
+  const totalLateMinutes = attendance.reduce((sum, item) => sum + Number(item.late_minutes || 0), 0);
+  const totalEarlyDepartureMinutes = attendance.reduce((sum, item) => sum + Number(item.early_departure_minutes || 0), 0);
   const absentDays = attendance.filter((item) => item.status === 'absent').length;
   const leaveDays = attendance.filter((item) => item.status === 'leave').length;
   const regularHours = attendance.reduce((sum, item) => sum + Number(item.regular_minutes || 0), 0) / 60;
@@ -643,7 +645,7 @@ function attendanceView() {
   return `
     <div class="page-head">
       <div>
-        <p>Tra cứu chấm công theo từng nhân viên và từng tháng</p>
+        <p>Tra cứu chấm công theo từng nhân viên và từng tháng. Giờ công được tính theo ca đã phân; ngày chưa phân ca dùng ca hành chính 08:00–17:00, nghỉ 12:00–13:00.</p>
       </div>
       ${canManageApproval() ? '<button class="btn primary" id="add-attendance">＋ Chấm công</button>' : ''}
     </div>
@@ -692,6 +694,8 @@ function attendanceView() {
         ['Đến sớm', earlyDays],
         ['Đi muộn', lateDays],
         ['Về sớm', earlyDepartureDays],
+        ['Tổng phút đi muộn', totalLateMinutes],
+        ['Tổng phút về sớm', totalEarlyDepartureMinutes],
         ['Tăng ca (giờ)', overtimeHours.toLocaleString('vi-VN', { maximumFractionDigits: 2 })],
         ...(isManager() ? [] : [['Tiền tăng ca', money(overtimePay)]]),
         ['Vắng', absentDays],
@@ -718,6 +722,7 @@ function attendanceView() {
             <tr>
               <th>Ngày</th>
               <th>Thứ</th>
+              <th>Ca áp dụng</th>
               <th>Giờ vào</th>
               <th>Tình trạng vào</th>
               <th>Giờ ra</th>
@@ -735,11 +740,12 @@ function attendanceView() {
               <tr>
                 <td><b>${esc(item.work_date)}</b></td>
                 <td>${esc(weekdayName(item.work_date))}</td>
+                <td><b>${esc(item.shift_name || 'Ca hành chính mặc định')}</b><small>${esc(String(item.shift_start_time || '08:00').slice(0,5))}–${esc(String(item.shift_end_time || '17:00').slice(0,5))}</small></td>
                 <td>${esc(item.check_in || '-')}</td>
                 <td>${badge(item.arrival_status || 'not_checked')}</td>
                 <td>${esc(item.check_out || '-')}</td>
                 <td>${badge(item.departure_status || 'not_checked')}</td>
-                <td>${Number(item.regular_hours || 0).toLocaleString('vi-VN', { maximumFractionDigits: 2 })}</td>
+                <td>${item.calculation_status === 'invalid' ? `<span class="badge red" title="${esc(item.calculation_error || 'Cấu hình ca không hợp lệ')}">Cần cấu hình ca</span>` : Number(item.regular_hours || 0).toLocaleString('vi-VN', { maximumFractionDigits: 2 })}</td>
                 <td>${Number(item.overtime_hours || 0).toLocaleString('vi-VN', { maximumFractionDigits: 2 })}</td>
                 <td><b>${isManager() ? '—' : money(item.overtime_pay)}</b></td>
                 <td>${badge(item.status)}</td>
@@ -752,7 +758,7 @@ function attendanceView() {
               </tr>
             `).join('') || `
               <tr>
-                <td colspan="${canEditAttendance() ? 12 : 11}" class="empty">
+                <td colspan="${canEditAttendance() ? 13 : 12}" class="empty">
                   Chưa có dữ liệu chấm công của ${esc(selectedEmployee?.full_name || 'nhân viên')} trong tháng này.
                 </td>
               </tr>
@@ -972,7 +978,7 @@ function buildAttendanceWorkbook(employee, month, attendance) {
   rows.push(excelRow(6, []));
   rows.push(excelRow(7, [
     'Ngày', 'Thứ', 'Giờ vào', 'Tình trạng vào', 'Giờ ra', 'Tình trạng ra',
-    'Tăng ca (giờ)', 'Tiền tăng ca (VND)', 'Trạng thái ngày', 'Ghi chú', 'Giờ thường',
+    'Tăng ca (giờ)', 'Tiền tăng ca (VND)', 'Trạng thái ngày', 'Ghi chú', 'Giờ thường', 'Ca áp dụng',
   ], { styleId: 3, height: 34 }));
 
   const orderedAttendance = [...attendance].sort((a, b) => String(a.work_date).localeCompare(String(b.work_date)));
@@ -996,13 +1002,14 @@ function buildAttendanceWorkbook(employee, month, attendance) {
       statusLabels[item.status] || item.status || '-',
       item.note || '-',
       Number(Number(item.regular_hours || 0).toFixed(2)),
+      `${item.shift_name || 'Ca hành chính mặc định'} (${String(item.shift_start_time || '08:00').slice(0,5)}-${String(item.shift_end_time || '17:00').slice(0,5)})`,
     ], { styleId: 4, height: 24 }));
   });
 
   const lastRow = Math.max(7, orderedAttendance.length + 7);
   const worksheetXml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
-  <dimension ref="A1:K${lastRow}"/>
+  <dimension ref="A1:L${lastRow}"/>
   <sheetViews><sheetView workbookViewId="0"><pane ySplit="7" topLeftCell="A8" activePane="bottomLeft" state="frozen"/><selection pane="bottomLeft" activeCell="A8" sqref="A8"/></sheetView></sheetViews>
   <sheetFormatPr defaultRowHeight="20"/>
   <cols>
@@ -1017,10 +1024,11 @@ function buildAttendanceWorkbook(employee, month, attendance) {
     <col min="9" max="9" width="18" customWidth="1"/>
     <col min="10" max="10" width="38" customWidth="1"/>
     <col min="11" max="11" width="17" customWidth="1"/>
+    <col min="12" max="12" width="32" customWidth="1"/>
   </cols>
   <sheetData>${rows.join('')}</sheetData>
-  <autoFilter ref="A7:K${lastRow}"/>
-  <mergeCells count="1"><mergeCell ref="A1:K1"/></mergeCells>
+  <autoFilter ref="A7:L${lastRow}"/>
+  <mergeCells count="1"><mergeCell ref="A1:L1"/></mergeCells>
   <pageMargins left="0.25" right="0.25" top="0.5" bottom="0.5" header="0.2" footer="0.2"/>
   <pageSetup paperSize="9" orientation="landscape" fitToWidth="1" fitToHeight="0"/>
 </worksheet>`;
@@ -1456,7 +1464,7 @@ function payrollView() {
                 <td>${item.legacy_snapshot ? '—' : Number(item.overtime_hours || 0).toLocaleString('vi-VN', { maximumFractionDigits: 2 })}</td>
                 <td>${item.legacy_snapshot ? '—' : money(item.overtime_pay)}</td>
                 <td><b>${money(item.net_salary)}</b></td>
-                <td>${badge(item.status)} ${item.is_locked ? '<span class="badge blue">🔒 Đã khóa</span>' : ''}</td>
+                <td>${badge(item.status)} ${item.is_locked ? '<span class="badge blue">🔒 Đã khóa</span>' : ''} ${Number(item.invalid_attendance_records || 0) > 0 ? `<span class="badge red" title="Có bản ghi chấm công chưa thể tính do cấu hình ca/giờ không hợp lệ">Cần kiểm tra công (${Number(item.invalid_attendance_records)})</span>` : ''}</td>
                 ${approver ? `
                   <td>
                     <div class="actions">
@@ -1488,7 +1496,7 @@ function scheduleView() {
   const rows = (state.schedule || []).filter((row) => !selectedId || Number(row.employee_id) === selectedId);
   return `
     <div class="page-head"><div><p>Phân công lịch làm việc theo ngày và ca cho từng nhân viên.</p>
-      <p class="sub">Lịch ca phục vụ lập kế hoạch. Công thức chấm công/lương hiện vẫn dựa trên khung hành chính 08:00–17:00, chưa tự đổi theo ca.</p></div>
+      <p class="sub">Bản tuần 4 đã tính giờ công theo ca được phân và trừ đúng khoảng nghỉ. Ngày chưa phân ca dùng ca hành chính mặc định 08:00–17:00, nghỉ 12:00–13:00. Ca qua đêm là nội dung tuần 5.</p></div>
       <div class="head-actions">
         ${!personal ? '<button class="btn primary" id="assign-shift">＋ Phân ca</button>' : ''}
         ${canManageHR() && !personal ? '<button class="btn" id="add-shift">＋ Tạo ca</button>' : ''}
@@ -1508,13 +1516,13 @@ function scheduleView() {
       <tbody>${rows.map(item=>`<tr><td>${esc(item.work_date)}</td>
         ${personal ? '' : `<td>${esc(item.employee_code)} - ${esc(item.employee_name)}</td>`}
         <td>${esc(item.shift_name)}</td><td>${esc(item.start_time)}</td><td>${esc(item.end_time)}</td>
-        <td>${esc(item.break_minutes)} phút</td><td>${esc(item.note || '-')}</td>
+        <td>${item.break_start && item.break_end ? `${esc(String(item.break_start).slice(0,5))}–${esc(String(item.break_end).slice(0,5))} (${esc(item.break_minutes)} phút)` : 'Không nghỉ'}</td><td>${esc(item.note || '-')}</td>
         ${personal ? '' : `<td><div class="actions"><button class="action edit-schedule" data-id="${item.id}">Sửa</button><button class="action danger del-schedule" data-id="${item.id}">Xóa</button></div></td>`}
         </tr>`).join('') || `<tr><td class="empty" colspan="${personal ? 6 : 8}">Chưa phân công ca làm trong tháng này</td></tr>`}</tbody>
       </table></div></div>
     <div class="card table-card"><div class="card-head"><div><h3>Danh mục ca làm</h3><span>Manager được xem; Admin/HR có thể tạo và chỉnh sửa ca.</span></div></div>
-      <div class="responsive-table"><table><thead><tr><th>Mã ca</th><th>Tên ca</th><th>Giờ bắt đầu</th><th>Giờ kết thúc</th><th>Phút nghỉ</th><th>Trạng thái</th>${canManageHR() && !personal ? '<th>Thao tác</th>' : ''}</tr></thead><tbody>
-      ${(state.shifts || []).map(row=>`<tr><td>${esc(row.code)}</td><td>${esc(row.name)}</td><td>${esc(row.start_time)}</td><td>${esc(row.end_time)}</td><td>${esc(row.break_minutes)}</td><td>${Number(row.active) ? 'Đang dùng' : 'Tạm ngừng'}</td>
+      <div class="responsive-table"><table><thead><tr><th>Mã ca</th><th>Tên ca</th><th>Giờ bắt đầu</th><th>Giờ kết thúc</th><th>Khoảng nghỉ</th><th>Trạng thái</th>${canManageHR() && !personal ? '<th>Thao tác</th>' : ''}</tr></thead><tbody>
+      ${(state.shifts || []).map(row=>`<tr><td>${esc(row.code)}</td><td>${esc(row.name)}</td><td>${esc(row.start_time)}</td><td>${esc(row.end_time)}</td><td>${row.break_start && row.break_end ? `${esc(String(row.break_start).slice(0,5))}–${esc(String(row.break_end).slice(0,5))} (${esc(row.break_minutes)} phút)` : (Number(row.break_minutes || 0) > 0 ? '<span class="badge red">Cần cấu hình</span>' : 'Không nghỉ')}</td><td>${Number(row.active) ? 'Đang dùng' : 'Tạm ngừng'}</td>
       ${canManageHR() && !personal ? `<td><button class="action edit-shift" data-id="${row.id}">Sửa</button></td>` : ''}</tr>`).join('') || '<tr><td colspan="7" class="empty">Chưa có ca làm</td></tr>'}
       </tbody></table></div></div>`;
 }
@@ -1522,20 +1530,28 @@ function scheduleView() {
 function openShiftModal(id=null) {
   if (!canManageHR()) return;
   const shift = state.shifts.find(row => Number(row.id) === Number(id)) || {};
+  const defaultBreakStart = id ? String(shift.break_start || '').slice(0,5) : '12:00';
+  const defaultBreakEnd = id ? String(shift.break_end || '').slice(0,5) : '13:00';
+  const defaultBreakMode = id ? ((Number(shift.break_minutes || 0) > 0 || shift.break_start || shift.break_end) ? 1 : 0) : 1;
   const fields = [
     inputField('code','Mã ca',shift.code||''),
     inputField('name','Tên ca',shift.name||''),
     inputField('start_time','Giờ bắt đầu',String(shift.start_time||'08:00').slice(0,5),'time'),
     inputField('end_time','Giờ kết thúc',String(shift.end_time||'17:00').slice(0,5),'time'),
-    inputField('break_minutes','Phút nghỉ giữa ca',shift.break_minutes??60,'number',{min:0}),
+    selectField('break_mode','Nghỉ giữa ca',defaultBreakMode,[[1,'Có khoảng nghỉ'],[0,'Không nghỉ']]),
+    inputField('break_start','Bắt đầu nghỉ giữa ca',defaultBreakStart,'time',{required:false}),
+    inputField('break_end','Kết thúc nghỉ giữa ca',defaultBreakEnd,'time',{required:false}),
     selectField('active','Trạng thái',shift.active??1,[[1,'Đang dùng'],[0,'Tạm ngừng']]),
-    '<div class="field full"><small>Ca làm hiện hỗ trợ khung giờ trong một ngày, chưa hỗ trợ qua đêm.</small></div>',
+    '<div class="field full"><small>Nhập cả hai mốc nghỉ hoặc để trống cả hai nếu ca không có nghỉ. Hệ thống tự tính số phút nghỉ. Tuần 4 hỗ trợ ca trong cùng ngày; ca qua đêm được bổ sung ở tuần 5.</small></div>',
   ].join('');
   modal(id ? 'Sửa ca làm' : 'Tạo ca làm', fields, async el => {
     await api('work-shifts', {method:id?'PUT':'POST',body:JSON.stringify({
       id, code:$('#code',el).value.trim(), name:$('#name',el).value.trim(),
       start_time:$('#start_time',el).value, end_time:$('#end_time',el).value,
-      break_minutes:Number($('#break_minutes',el).value),active:Number($('#active',el).value),
+      break_mode:Number($('#break_mode',el).value),
+      break_start:$('#break_start',el).value || null,
+      break_end:$('#break_end',el).value || null,
+      active:Number($('#active',el).value),
     })});
   });
 }
@@ -1729,7 +1745,7 @@ function myPayrollView() {
                 <td>${item.legacy_snapshot ? '—' : `${numberHours(item.overtime_hours)} giờ`}</td>
                 <td>${money(item.overtime_pay)}</td>
                 <td><b>${money(item.net_salary)}</b></td>
-                <td>${badge(item.status)} ${item.is_locked ? '<span class="badge blue">🔒 Đã khóa</span>' : ''}</td>
+                <td>${badge(item.status)} ${item.is_locked ? '<span class="badge blue">🔒 Đã khóa</span>' : ''} ${Number(item.invalid_attendance_records || 0) > 0 ? `<span class="badge red" title="Có bản ghi chấm công chưa thể tính do cấu hình ca/giờ không hợp lệ">Cần kiểm tra công (${Number(item.invalid_attendance_records)})</span>` : ''}</td>
               </tr>
             `).join('') || '<tr><td colspan="11" class="empty">Không có bảng lương trong tháng đã chọn</td></tr>'}
           </tbody>
@@ -1783,7 +1799,7 @@ function employeeHomeView() {
       <div class="stat">
         <div class="stat-label">Lương dự kiến</div>
         <div class="stat-value">${money(data.estimated_salary)}</div>
-        <div class="stat-note">Giờ thường: ${Number(data.regular_hours || 0).toLocaleString('vi-VN', { maximumFractionDigits: 2 })} giờ (${money(data.regular_pay)}). Tăng ca: ${Number(data.overtime_hours || 0).toLocaleString('vi-VN', { maximumFractionDigits: 2 })} giờ (${money(data.overtime_pay)}).</div>
+        <div class="stat-note">Giờ thường: ${Number(data.regular_hours || 0).toLocaleString('vi-VN', { maximumFractionDigits: 2 })} giờ (${money(data.regular_pay)}). Tăng ca: ${Number(data.overtime_hours || 0).toLocaleString('vi-VN', { maximumFractionDigits: 2 })} giờ (${money(data.overtime_pay)}). ${Number(data.invalid_attendance_records || 0) > 0 ? `<span class="badge red">Có ${Number(data.invalid_attendance_records)} bản ghi cần kiểm tra</span>` : ''}</div>
       </div>
       <div class="stat">
         <div class="stat-label">Bảng lương gần nhất</div>
@@ -1846,18 +1862,20 @@ function employeeHomeView() {
         </div>
         <div class="responsive-table">
           <table>
-            <thead><tr><th>Ngày</th><th>Vào</th><th>Tình trạng vào</th><th>Ra</th><th>Tình trạng ra</th><th>Tăng ca</th></tr></thead>
+            <thead><tr><th>Ngày</th><th>Ca</th><th>Vào</th><th>Tình trạng vào</th><th>Ra</th><th>Tình trạng ra</th><th>Giờ thường</th><th>Tăng ca</th></tr></thead>
             <tbody>
               ${(data.attendance || []).slice(0, 10).map((item) => `
                 <tr>
                   <td>${esc(item.work_date)}</td>
+                  <td>${esc(item.shift_name || 'Ca hành chính mặc định')}<small>${esc(String(item.shift_start_time || '08:00').slice(0,5))}–${esc(String(item.shift_end_time || '17:00').slice(0,5))}</small></td>
                   <td>${esc(item.check_in || '-')}</td>
                   <td>${badge(item.arrival_status || 'not_checked')}</td>
                   <td>${esc(item.check_out || '-')}</td>
                   <td>${badge(item.departure_status || 'not_checked')}</td>
+                  <td>${Number(item.regular_hours || 0).toLocaleString('vi-VN', { maximumFractionDigits: 2 })} h</td>
                   <td>${Number(item.overtime_hours || 0).toLocaleString('vi-VN', { maximumFractionDigits: 2 })} h</td>
                 </tr>
-              `).join('') || '<tr><td colspan="6" class="empty">Chưa có chấm công</td></tr>'}
+              `).join('') || '<tr><td colspan="8" class="empty">Chưa có chấm công</td></tr>'}
             </tbody>
           </table>
         </div>
@@ -2119,7 +2137,7 @@ function openAttendanceModal() {
       [['auto', 'Tự động theo giờ vào'], ['absent', 'Vắng'], ['leave', 'Nghỉ']],
     ),
     inputField('note', 'Ghi chú', '', 'text', { full: true, required: false }),
-    '<div class="field full"><small>Trước 08:00 là đến sớm; sau 08:00 là đi muộn. Trước 17:00 là về sớm; sau 17:00 sẽ tính tăng ca theo số phút thực tế.</small></div>',
+    '<div class="field full"><small>Trạng thái đến/về và giờ công được tính theo ca đã phân trong ngày. Nếu chưa phân ca, hệ thống dùng ca hành chính 08:00–17:00, nghỉ 12:00–13:00. Đến sớm không tự cộng vào giờ công thường.</small></div>',
   ].join('');
 
   modal('Chấm công nhân viên', fields, async (element) => {
@@ -2130,8 +2148,7 @@ function openAttendanceModal() {
         work_date: $('#work_date', element).value,
         check_in: $('#check_in', element).value || null,
         check_out: $('#check_out', element).value || null,
-        // Gửi đúng trạng thái người dùng đã chọn. Backend tự quy đổi
-        // 'auto' thành 'present' hoặc 'late' theo mốc 08:00.
+        // Backend tự xác định trạng thái theo giờ bắt đầu của ca được phân.
         status: $('#status', element).value,
         note: $('#note', element).value.trim(),
       }),
@@ -2171,7 +2188,7 @@ function openAttendanceEditModal(id) {
     ),
     inputField('note', 'Ghi chú', record.note || '', 'text', { full: true, required: false }),
     inputField('change_reason', 'Lý do sửa chấm công (bắt buộc)', '', 'text', { full: true, placeholder: 'Ví dụ: Điều chỉnh theo xác nhận trưởng bộ phận' }),
-    '<div class="field full"><small>Khi chọn tự động, hệ thống tính lại trạng thái đến sớm/đi muộn và tiền tăng ca theo giờ vào/ra đã sửa.</small></div>',
+    `<div class="field full"><small>Ca áp dụng: ${esc(record.shift_name || 'Ca hành chính mặc định')} (${esc(String(record.shift_start_time || '08:00').slice(0,5))}–${esc(String(record.shift_end_time || '17:00').slice(0,5))}). Khi lưu, hệ thống tính lại giờ thường sau khi trừ khung nghỉ và phân loại đến sớm/đi muộn, về sớm/tăng ca.</small></div>`,
   ].join('');
 
   modal('Sửa chấm công', fields, async (element) => {

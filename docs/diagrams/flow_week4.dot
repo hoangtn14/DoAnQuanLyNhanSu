@@ -1,0 +1,16 @@
+digraph AttendanceFlow {
+  graph [rankdir=TB, bgcolor="white", pad="0.25", nodesep="0.35", ranksep="0.45", fontname="DejaVu Sans", label="Quy trình tính giờ công trong ca chuẩn – tuần 4", labelloc=t, fontsize=18];
+  node [shape=box, style="rounded,filled", fillcolor="#F1F5F9", color="#64748B", fontname="DejaVu Sans", fontsize=10, margin="0.16,0.1"];
+  edge [color="#64748B", penwidth=1.1, arrowsize=0.75, fontname="DejaVu Sans", fontsize=9];
+  start [shape=oval, label="Bắt đầu", fillcolor="#DBEAFE"];
+  lookup [label="Lấy ca theo employee_id + work_date\nKhông có lịch → dùng ca HC mặc định"];
+  validate [label="Kiểm tra giờ ca và khoảng nghỉ\nCa cùng ngày · nghỉ nằm trong ca"];
+  clock [label="Nhận giờ vào / giờ ra\nKiểm tra định dạng và thứ tự thời gian"];
+  overlap [label="Tính phần giao giữa\nthời gian có mặt và thời gian ca"];
+  break [label="Trừ phần giao với\nkhoảng nghỉ giữa ca"];
+  regular [label="Giờ thường = phần giao còn lại\nĐến sớm không được cộng thêm"];
+  status [label="Phân loại trạng thái\nĐến sớm / đúng giờ / đi muộn\nVề sớm / đúng giờ / tăng ca"];
+  ot [label="Tăng ca = thời gian có mặt\nsau giờ kết thúc ca"];
+  result [shape=oval, label="Trả phút công và trạng thái", fillcolor="#DCFCE7"];
+  start -> lookup -> validate -> clock -> overlap -> break -> regular -> status -> ot -> result;
+}

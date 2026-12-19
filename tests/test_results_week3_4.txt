@@ -1,0 +1,4 @@
+HRFlow attendance engine tests: 33/33 passed
+PHP lint: PASS
+JavaScript syntax: PASS
+Static source contract checks: PASS
